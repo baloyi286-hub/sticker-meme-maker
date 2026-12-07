@@ -95,6 +95,9 @@ class MemeEditor extends StatefulWidget {
 }
 
 class _MemeEditorState extends State<MemeEditor> {
+  Uint8List? soundtrackBytes;
+  String? soundtrackName;
+  double soundtrackVolume = 1.0;
   final layers = <StickerLayer>[];
   final textLayers = <MemeTextLayer>[];
   int? selectedText;
@@ -389,11 +392,34 @@ class _MemeEditorState extends State<MemeEditor> {
     Future<void>.delayed(const Duration(seconds: 2), () => html.Url.revokeObjectUrl(url));
   }
 
+  Future<void> pickSoundtrack() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['mp3', 'm4a', 'aac', 'wav'],
+      withData: true,
+    );
+    if (result == null || result.files.isEmpty) return;
+    final file = result.files.single;
+    if (file.bytes == null) { message('Unable to read the selected audio file.'); return; }
+    if (file.bytes!.length > 8 * 1024 * 1024) {
+      message('Choose an audio file smaller than 8 MB.');
+      return;
+    }
+    setState(() {
+      soundtrackBytes = file.bytes!;
+      soundtrackName = file.name;
+    });
+  }
+
   Future<void> exportAnimatedMp4() async {
     if (exportingMp4) return;
     setState(() => exportingMp4 = true);
     try {
       final data = snapshot()..['canvasWidth'] = canvasWidth;
+      if (soundtrackBytes != null) {
+        data['soundtrack'] = base64Encode(soundtrackBytes!);
+        data['soundtrackVolume'] = soundtrackVolume;
+      }
       await exportAnimatedMemeJs(jsonEncode(data).toJS).toDart;
       message('MP4 downloaded. Ready for WhatsApp Status.');
     } catch (error) {
@@ -427,6 +453,9 @@ class _MemeEditorState extends State<MemeEditor> {
     'captionWidth': captionWidth, 'captionAlign': captionAlign.name,
     'layers': layers.map((layer) => layer.toJson()).toList(),
     'textLayers': textLayers.map((layer) => layer.toJson()).toList(),
+    if (soundtrackBytes != null) 'soundtrack': base64Encode(soundtrackBytes!),
+    'soundtrackName': soundtrackName,
+    'soundtrackVolume': soundtrackVolume,
   };
 
   Map<String, dynamic> allProjects() {
@@ -453,6 +482,10 @@ class _MemeEditorState extends State<MemeEditor> {
   void loadProject(String name) {
     final data = Map<String, dynamic>.from(allProjects()[name] as Map);
     setState(() {
+      soundtrackBytes = data['soundtrack'] is String
+        ? base64Decode(data['soundtrack'] as String) : null;
+      soundtrackName = data['soundtrackName'] as String?;
+      soundtrackVolume = (data['soundtrackVolume'] as num?)?.toDouble() ?? 1.0;
       layers..clear()..addAll((data['layers'] as List).map(
         (e) => StickerLayer.fromJson(Map<String, dynamic>.from(e as Map))));
       for (final layer in textLayers) { layer.dispose(); }
@@ -505,6 +538,9 @@ class _MemeEditorState extends State<MemeEditor> {
 
   void newProject() => setState(() {
     layers.clear();
+    soundtrackBytes = null;
+    soundtrackName = null;
+    soundtrackVolume = 1.0;
     for (final layer in textLayers) { layer.dispose(); }
     textLayers.clear();
     selectedText = null;
@@ -780,6 +816,9 @@ class _MemeEditorState extends State<MemeEditor> {
             editingText = true;
           }), icon: const Icon(Icons.text_fields), label: const Text('Add text')),
           const SizedBox(width: 8),
+          FilledButton.icon(onPressed: pickSoundtrack,
+            icon: const Icon(Icons.music_note), label: const Text('Add sound')),
+          const SizedBox(width: 8),
           FilledButton(onPressed: exportPng, child: const Text('Download As Image')),
           const SizedBox(width: 8),
           FilledButton.icon(onPressed: exportingMp4 ? null : exportAnimatedMp4,
@@ -787,6 +826,20 @@ class _MemeEditorState extends State<MemeEditor> {
               child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.movie),
             label: const Text('Download As Animation')),
         ])),
+        if (soundtrackBytes != null)
+          SingleChildScrollView(scrollDirection: Axis.horizontal, child: Row(children: [
+            const Icon(Icons.audiotrack, size: 18),
+            const SizedBox(width: 4),
+            Text(soundtrackName ?? 'Soundtrack', overflow: TextOverflow.ellipsis),
+            const SizedBox(width: 8),
+            const Text('Volume'),
+            SizedBox(width: 130, child: Slider(
+              value: soundtrackVolume, min: 0, max: 1,
+              onChanged: (v) => setState(() => soundtrackVolume = v))),
+            IconButton(tooltip: 'Remove sound', onPressed: () => setState(() {
+              soundtrackBytes = null; soundtrackName = null;
+            }), icon: const Icon(Icons.close)),
+          ])),
         SingleChildScrollView(scrollDirection: Axis.horizontal, child: Row(children: [
           OutlinedButton(onPressed: selected == null && selectedText == null ? null :
             () => setState(() {

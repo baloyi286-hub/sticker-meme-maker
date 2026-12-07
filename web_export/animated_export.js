@@ -188,6 +188,20 @@ async function prepareExportFonts(project) {
   }));
 }
 
+async function decodeSoundtrack(project) {
+  if (!project.soundtrack) return null;
+  const bytes = stickerBytes(project.soundtrack);
+  const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    const buffer = await audioContext.decodeAudioData(bytes.buffer.slice(0));
+    if (!buffer.length) throw new Error('The selected sound file is empty.');
+    return { audioContext, buffer };
+  } catch (error) {
+    await audioContext.close();
+    throw new Error('Could not decode the selected sound file: ' + error.message);
+  }
+}
+
 async function recordMobileMeme(project, render) {
   await prepareExportFonts(project);
   const mimeType = supportedMp4RecorderType();
@@ -202,7 +216,7 @@ async function recordMobileMeme(project, render) {
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Could not initialize mobile video canvas.');
   const stickers = [];
-  let stream, recorder;
+  let stream, recorder, soundtrack, audioSource;
   try {
     for (const layer of project.layers) stickers.push(await prepareNativeSticker(layer));
     // Keep a live rendering loop; browsers advance GIF/WebP HTMLImageElements
@@ -211,6 +225,21 @@ async function recordMobileMeme(project, render) {
     const draw = () => render(ctx, project, stickers, (performance.now() - animationStart) * 1000, width, height);
     draw();
     stream = canvas.captureStream(fps);
+    if (project.soundtrack) {
+      soundtrack = await decodeSoundtrack(project);
+      const destination = soundtrack.audioContext.createMediaStreamDestination();
+      const gain = soundtrack.audioContext.createGain();
+      gain.gain.value = Math.max(0, Math.min(1, project.soundtrackVolume ?? 1));
+      audioSource = soundtrack.audioContext.createBufferSource();
+      audioSource.buffer = soundtrack.buffer;
+      audioSource.loop = true;
+      audioSource.connect(gain);
+      gain.connect(destination);
+      await soundtrack.audioContext.resume();
+      const audioTrack = destination.stream.getAudioTracks()[0];
+      if (!audioTrack) throw new Error('Audio capture is not supported on this browser.');
+      stream.addTrack(audioTrack);
+    }
     recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 2500000 });
     const chunks = [];
     const completed = new Promise((resolve, reject) => {
@@ -220,6 +249,7 @@ async function recordMobileMeme(project, render) {
         reject(new Error('Mobile recorder produced an empty video.'));
     });
     recorder.start();
+    if (audioSource) audioSource.start();
     const start = performance.now();
     animationStart = start;
     await new Promise((resolve, reject) => {
@@ -236,7 +266,9 @@ async function recordMobileMeme(project, render) {
     downloadMp4(blob);
   } finally {
     if (recorder && recorder.state !== 'inactive') recorder.stop();
+    if (audioSource) { try { audioSource.stop(); } catch (_) {} }
     if (stream) stream.getTracks().forEach(track => track.stop());
+    if (soundtrack) await soundtrack.audioContext.close();
     stickers.forEach(sticker => sticker.close());
   }
 }
@@ -333,7 +365,7 @@ window.exportAnimatedMeme = async function (json) {
     const type = imageMime(stickerBytes(layer.bytes));
     return type === 'image/webp' || type === 'image/gif';
   });
-  if (isMobilePlatform() && needsNativeDecoder && !('ImageDecoder' in window)) {
+  if (isMobilePlatform() && (project.soundtrack || (needsNativeDecoder && !('ImageDecoder' in window)))) {
     return recordMobileMeme(project, drawMemeFrame);
   }
   if (!('VideoEncoder' in window) || !('VideoFrame' in window)) {
@@ -350,7 +382,9 @@ window.exportAnimatedMeme = async function (json) {
   const { Muxer, ArrayBufferTarget } = await import('https://esm.sh/mp4-muxer@5.2.2');
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
-    target, video: { codec: 'avc', width, height }, fastStart: 'in-memory',
+    target, video: { codec: 'avc', width, height },
+    ...(project.soundtrack ? { audio: { codec: 'aac', sampleRate: 48000, numberOfChannels: 2 } } : {}),
+    fastStart: 'in-memory',
     firstTimestampBehavior: 'offset'
   });
   let failure;
@@ -384,7 +418,28 @@ window.exportAnimatedMeme = async function (json) {
     error: error => { failure = error; }
   });
   const stickers = [];
+  let soundtrack, audioEncoder;
   try {
+    if (project.soundtrack) {
+      if (!('AudioEncoder' in window) || !('AudioData' in window)) {
+        throw new Error('Audio MP4 export requires a browser supporting WebCodecs audio encoding.');
+      }
+      soundtrack = await decodeSoundtrack(project);
+      const audioSupport = await AudioEncoder.isConfigSupported({
+        codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000
+      });
+      if (!audioSupport.supported) throw new Error('AAC audio encoding is unavailable in this browser.');
+      audioEncoder = new AudioEncoder({
+        output: (chunk, meta) => {
+          try { muxer.addAudioChunk(chunk, meta); }
+          catch (error) { failure = error; }
+        },
+        error: error => { failure = error; }
+      });
+      audioEncoder.configure({
+        codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000
+      });
+    }
     encoder.configure({
       codec, width, height, bitrate: 2500000, framerate: fps,
       avc: { format: 'avc' }
@@ -405,12 +460,46 @@ window.exportAnimatedMeme = async function (json) {
       if (encoder.encodeQueueSize > 8) await new Promise(resolve => setTimeout(resolve, 10));
     }
     await encoder.flush();
+    if (audioEncoder) {
+      const buffer = soundtrack.buffer;
+      const sampleRate = 48000;
+      const frameCount = Math.round(seconds * sampleRate);
+      const channels = 2;
+      const samplesPerChunk = 1024;
+      const volume = Math.max(0, Math.min(1, project.soundtrackVolume ?? 1));
+      // Linear resampling also handles mono and non-48kHz source files.
+      const left = buffer.getChannelData(0);
+      const right = buffer.getChannelData(Math.min(1, buffer.numberOfChannels - 1));
+      for (let offset = 0; offset < frameCount; offset += samplesPerChunk) {
+        const count = Math.min(samplesPerChunk, frameCount - offset);
+        const planar = new Float32Array(count * channels);
+        for (let i = 0; i < count; i++) {
+          const pos = ((offset + i) * buffer.sampleRate / sampleRate) % buffer.length;
+          const a = Math.floor(pos), b = (a + 1) % buffer.length, t = pos - a;
+          planar[i] = (left[a] * (1 - t) + left[b] * t) * volume;
+          planar[count + i] = (right[a] * (1 - t) + right[b] * t) * volume;
+        }
+        const audio = new AudioData({
+          format: 'f32-planar', sampleRate, numberOfFrames: count,
+          numberOfChannels: channels,
+          timestamp: Math.round(offset * 1000000 / sampleRate), data: planar
+        });
+        audioEncoder.encode(audio);
+        audio.close();
+        if (audioEncoder.encodeQueueSize > 12) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      }
+      await audioEncoder.flush();
+    }
     if (failure) throw failure;
     muxer.finalize();
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
     downloadMp4(blob);
   } finally {
     encoder.close();
+    if (audioEncoder) audioEncoder.close();
+    if (soundtrack) await soundtrack.audioContext.close();
     for (const sticker of stickers) sticker.close();
   }
 };
